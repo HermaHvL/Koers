@@ -108,8 +108,8 @@ const VIEWS={checkin:require('./views/checkin'),route:require('./views/route'),d
 function init(){const $=id=>document.getElementById(id),banner=$('banner'),main=$('app'),nav=$('nav'),say=m=>{banner.textContent=m;banner.hidden=false};
  const store=createStore(window.localStorage,{onError:say}),app=createApp(store),first=store.load();if(first.errors.length)say('Let op bij het laden: '+first.errors[0]);
  let cur='dashboard';
- const show=k=>{cur=k;clear(main);const box=h('div',{});main.append(box);VIEWS[k].mount(box,app);if(k==='meer'){const y=h('section',{});main.append(y);require('./views/sync').panel(y)}if(k==='analyse'){const x=h('div',{});main.append(x);require('./views/progress').mount(x,app)}clear(nav);TABS.forEach(([t,l,ic])=>nav.append(h('button',{type:'button','aria-current':cur===t?'page':null,onclick:()=>{app.editId=null;show(t)}},ic==='heart'?heart():ic==='flag'?flag():ic==='pin'?pin():icon(ic),h('span',{},l))));window.scrollTo(0,0);VIEWS.route.toggle(k==='route')};
- app.nav=show;show(cur);require('./views/sync').start(app,()=>{const e=document.activeElement;if(!['invoer','checkin','route'].includes(cur)&&!(e&&/INPUT|TEXTAREA|SELECT/.test(e.tagName)))show(cur)})}
+ const show=k=>{cur=k;clear(main);const box=h('div',{});main.append(box);VIEWS[k].mount(box,app);if(k==='meer'){const y=h('section',{});main.append(y);require('./views/sync').panel(y);const z=h('section',{});main.append(z);require('./views/strava').panel(z,app)}if(k==='analyse'){const x=h('div',{});main.append(x);require('./views/progress').mount(x,app)}clear(nav);TABS.forEach(([t,l,ic])=>nav.append(h('button',{type:'button','aria-current':cur===t?'page':null,onclick:()=>{app.editId=null;show(t)}},ic==='heart'?heart():ic==='flag'?flag():ic==='pin'?pin():icon(ic),h('span',{},l))));window.scrollTo(0,0);VIEWS.route.toggle(k==='route')};
+ app.nav=show;show(cur);const redraw=()=>{const e=document.activeElement;if(!['invoer','checkin','route'].includes(cur)&&!(e&&/INPUT|TEXTAREA|SELECT/.test(e.tagName)))show(cur)};require('./views/strava').start(app,redraw);require('./views/sync').start(app,()=>{const e=document.activeElement;if(!['invoer','checkin','route'].includes(cur)&&!(e&&/INPUT|TEXTAREA|SELECT/.test(e.tagName)))show(cur)})}
 document.addEventListener('DOMContentLoaded',init);
 
 },
@@ -803,7 +803,7 @@ function log(app,a,name){if(!a.sport||!a.start||!(a.sec>=60))return'skip';
   if(list.some(hit)){res='merged';const c=JSON.parse(JSON.stringify(st)),x=c.sessions.find(hit);x.measured={...measured,...x.measured};x.importKey=key;return{ok:true,state:c}}
   const n=addSession(st,{sport:a.sport,date,name,notes:'',measured});if(n.ok)n.state.sessions.find(x=>!list.some(y=>y.id===x.id)).importKey=key;return n});
  return r.ok?res:'fail'}
-module.exports={read,log};
+module.exports={read,log,stats};
 },
 "src/views/checkin.js":function(module,exports,require){
 const {h,s,clear}=require('./dom'),{pills}=require('./ui'),{isoDate,addDays,parseDate}=require('../core/util');
@@ -841,7 +841,7 @@ function merge(base,l,r){if(same(l,r))return l;if(same(l,base))return r;if(same(
  return l}
 function show(t){status=t;if(box&&box.isConnected)panel(box)}
 async function call(path,opt,token){const res=await fetch(URL_+path,{...opt,headers:{apikey:KEY,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(opt&&opt.headers)}});
- const t=await res.text(),j=t?JSON.parse(t):null;if(!res.ok){const e=new Error((j&&(j.message||j.msg||j.error_description))||'fout '+res.status);e.status=res.status;throw e}return j}
+ const t=await res.text(),j=t?JSON.parse(t):null;if(!res.ok){const e=new Error((j&&(j.error||j.message||j.msg||j.error_description))||'fout '+res.status);e.status=res.status;throw e}return j}
 const session=(j,o)=>({...o,token:j.access_token,refresh:j.refresh_token,expires:Date.now()+j.expires_in*1000,user:j.user.id,email:j.user.email});
 async function token(){let o=read();if(!o.refresh)return null;if(Date.now()>o.expires-60000){o=session(await call('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:JSON.stringify({refresh_token:o.refresh})}),o);write(o)}return o.token}
 async function sync(){if(busy){again=true;return}busy=true;
@@ -865,7 +865,26 @@ function panel(el){box=el;clear(el);const o=read();el.append(h('h3',{},'Synchron
 function start(a,redraw){app=a;refresh=redraw;const up=a.update,rep=a.replace;save=d=>rep(d);
  a.update=fn=>{const r=up(fn);if(r.ok)later();return r};a.replace=(d,snap)=>{const r=rep(d,snap);if(r.ok)later();return r};
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});window.addEventListener('online',sync);sync()}
-module.exports={start,panel,merge};
+module.exports={start,panel,merge,token,call};
+},
+"src/views/strava.js":function(module,exports,require){
+const {h,clear}=require('./dom'),sync=require('./sync'),A=require('../import/activity');
+let msg='',box=null,busy=false;
+const say=t=>{msg=t;if(box&&box.isConnected)panel(box,box.app)};
+const fn=async body=>{const t=await sync.token();if(!t)throw new Error('log eerst in bij Synchroniseren');return sync.call('/functions/v1/strava',{method:'POST',body:JSON.stringify(body)},t)};
+async function connect(){try{say('Strava openen…');location.href=(await fn({action:'connect'})).url}catch(e){say('Koppelen mislukt: '+e.message)}}
+async function fetchNew(app,refresh){if(busy||!app.get())return;busy=true;
+ try{say('Activiteiten ophalen…');const st=app.get(),known=[...(st.stravaSeen||[]),...(st.sessions||[]).map(x=>x.importKey).filter(Boolean)];
+  const res=await fn({action:'sync',known});let added=0,merged=0,failed=0;const seen=[];
+  for(const i of res.items){const r=A.log(app,A.stats(i),i.name);if(r==='fail')failed++;else{seen.push(i.key);if(r==='new')added++;if(r==='merged')merged++}}
+  if(seen.length)app.update(s=>({ok:true,state:{...s,stravaSeen:[...new Set([...(s.stravaSeen||[]),...seen])]}}));
+  localStorage.setItem('koers:strava',String(Date.now()));say(added+' toegevoegd, '+merged+' aangevuld'+(failed?', '+failed+' mislukt':'')+(res.more?'. Er staan er nog meer klaar: tik nog een keer.':'.'));if(refresh&&added+merged)refresh()}
+ catch(e){say('Ophalen mislukt: '+e.message)}finally{busy=false}}
+function panel(el,app){box=el;el.app=app;clear(el);el.append(h('h3',{},'Strava'),h('button',{type:'button',class:'btn',onclick:()=>fetchNew(app)},'Haal activiteiten op'),' ',h('button',{type:'button',class:'link',onclick:connect},'Koppel Strava'),h('p',{role:'status',class:'msg'},msg))}
+function start(app,refresh){const q=new URLSearchParams(location.search).get('strava');
+ if(q){history.replaceState(null,'',location.pathname);msg=q==='ok'?'Strava is gekoppeld.':'Koppelen met Strava is mislukt.';app.nav('meer');if(q==='ok')fetchNew(app,refresh);return}
+ const last=+localStorage.getItem('koers:strava');if(last&&Date.now()-last>3600000)fetchNew(app,refresh)}
+module.exports={panel,start};
 }},cache={};
 function norm(p){var o=[];p.split('/').forEach(function(s){if(s==='..')o.pop();else if(s!=='.'&&s)o.push(s)});return o.join('/')}
 function load(id){if(cache[id])return cache[id].exports;var m=cache[id]={exports:{}};defs[id](m,m.exports,function(r){var t=norm(id.split('/').slice(0,-1).join('/')+'/'+r);if(!defs[t]&&defs[t+'.js'])t+='.js';return load(t)});return m.exports}
